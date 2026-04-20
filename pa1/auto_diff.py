@@ -456,12 +456,15 @@ class DivOp(Op):
     def compute(self, node: Node, input_values: List[torch.Tensor]) -> torch.Tensor:
         """Return the element-wise division of input values."""
         assert len(input_values) == 2
-        """TODO: your code here"""
+        return input_values[0] / input_values[1]
     
 
     def gradient(self, node: Node, output_grad: Node) -> List[Node]:
         """Given gradient of division node, return partial adjoint to each input."""
-        """TODO: your code here"""
+        numerator, denominator = node.inputs
+        grad_numerator = output_grad / denominator
+        grad_denominator = (-1 * output_grad * numerator) / power(denominator, 2)
+        return [grad_numerator, grad_denominator]
 
 class DivByConstOp(Op):
     """Op to element-wise divide a nodes by a constant."""
@@ -477,11 +480,11 @@ class DivByConstOp(Op):
     def compute(self, node: Node, input_values: List[torch.Tensor]) -> torch.Tensor:
         """Return the element-wise division of the input value and the constant."""
         assert len(input_values) == 1
-        """TODO: your code here"""
+        return input_values[0] / node.constant
 
     def gradient(self, node: Node, output_grad: Node) -> List[Node]:
         """Given gradient of division node, return partial adjoint to the input."""
-        """TODO: your code here"""
+        return [output_grad / node.constant]
 
 class TransposeOp(Op):
     """Op to transpose a matrix."""
@@ -501,11 +504,11 @@ class TransposeOp(Op):
         - transpose(x, 1, 0) swaps first two dimensions
         """
         assert len(input_values) == 1
-        """TODO: your code here"""
+        return input_values[0].transpose(node.dim0, node.dim1)
 
     def gradient(self, node: Node, output_grad: Node) -> List[Node]:
         """Given gradient of transpose node, return partial adjoint to input."""
-        """TODO: your code here"""
+        return [transpose(output_grad, node.dim0, node.dim1)]
 
 class MatMulOp(Op):
     """Matrix multiplication op of two nodes."""
@@ -536,11 +539,14 @@ class MatMulOp(Op):
     def compute(self, node: Node, input_values: List[torch.Tensor]) -> torch.Tensor:
         """Return the matrix multiplication result of input values."""
         assert len(input_values) == 2
-        """TODO: your code here"""
+        return torch.matmul(input_values[0], input_values[1])
 
     def gradient(self, node: Node, output_grad: Node) -> List[Node]:
         """Given gradient of matmul node, return partial adjoint to each input."""
-        """TODO: your code here"""
+        lhs, rhs = node.inputs
+        grad_lhs = matmul(output_grad, transpose(rhs, -1, -2))
+        grad_rhs = matmul(transpose(lhs, -1, -2), output_grad)
+        return [grad_lhs, grad_rhs]
 
 
 class SoftmaxOp(Op):
@@ -557,11 +563,14 @@ class SoftmaxOp(Op):
     def compute(self, node: Node, input_values: List[torch.Tensor]) -> torch.Tensor:
         """Return softmax of input along specified dimension."""
         assert len(input_values) == 1
-        """TODO: your code here"""
+        return torch.softmax(input_values[0], dim=node.dim)
 
     def gradient(self, node: Node, output_grad: Node) -> List[Node]:
         """Given gradient of softmax node, return partial adjoint to input."""
-        """TODO: your code here"""
+        softmax_out = node
+        dim = node.dim if isinstance(node.dim, tuple) else (node.dim,)
+        dot = sum_op(output_grad * softmax_out, dim=dim, keepdim=True)
+        return [softmax_out * (output_grad - dot)]
 
 
 class LayerNormOp(Op):
@@ -578,14 +587,38 @@ class LayerNormOp(Op):
     def compute(self, node: Node, input_values: List[torch.Tensor]) -> torch.Tensor:
         """Return layer normalized input."""
         assert len(input_values) == 1
-        """TODO: your code here"""
+        x = input_values[0]
+        reduce_dims = tuple(range(-len(node.normalized_shape), 0))
+        mean_x = x.mean(dim=reduce_dims, keepdim=True)
+        centered = x - mean_x
+        var = (centered * centered).mean(dim=reduce_dims, keepdim=True)
+        return centered / torch.sqrt(var + node.eps)
 
     def gradient(self, node: Node, output_grad: Node) -> List[Node]:
         """
         Given gradient of the LayerNorm node wrt its output, return partial 
         adjoint (gradient) wrt the input x.
         """
-        """TODO: your code here"""
+        x = node.inputs[0]
+        reduce_dims = tuple(range(-len(node.normalized_shape), 0))
+        num_features = 1
+        for size in node.normalized_shape:
+            num_features *= size
+
+        mean_x = sum_op(x, dim=reduce_dims, keepdim=True) / num_features
+        centered = x - mean_x
+        var = sum_op(power(centered, 2), dim=reduce_dims, keepdim=True) / num_features
+        inv_std = power(var + node.eps, -0.5)
+        x_hat = centered * inv_std
+
+        grad_sum = sum_op(output_grad, dim=reduce_dims, keepdim=True)
+        grad_dot = sum_op(output_grad * x_hat, dim=reduce_dims, keepdim=True)
+        dx = inv_std * (
+            output_grad
+            - (grad_sum / num_features)
+            - x_hat * (grad_dot / num_features)
+        )
+        return [dx]
 
 class ReLUOp(Op):
     """ReLU activation function."""
@@ -600,11 +633,11 @@ class ReLUOp(Op):
     def compute(self, node: Node, input_values: List[torch.Tensor]) -> torch.Tensor:
         """Return ReLU of input."""
         assert len(input_values) == 1
-        """TODO: your code here"""
+        return torch.relu(input_values[0])
 
     def gradient(self, node: Node, output_grad: Node) -> List[Node]:
         """Given gradient of ReLU node, return partial adjoint to input."""
-        """TODO: your code here"""
+        return [output_grad * greater(node.inputs[0], zeros_like(node.inputs[0]))]
 
 class SqrtOp(Op):
     """Op to compute element-wise square root."""
@@ -618,10 +651,10 @@ class SqrtOp(Op):
 
     def compute(self, node: Node, input_values: List[torch.Tensor]) -> torch.Tensor:
         assert len(input_values) == 1
-        """TODO: your code here"""
+        return torch.sqrt(input_values[0])
 
     def gradient(self, node: Node, output_grad: Node) -> List[Node]:
-        """TODO: your code here"""
+        return [output_grad / (2 * node)]
 
 class PowerOp(Op):
     """Op to compute element-wise power."""
@@ -636,10 +669,11 @@ class PowerOp(Op):
 
     def compute(self, node: Node, input_values: List[torch.Tensor]) -> torch.Tensor:
         assert len(input_values) == 1
-        """TODO: your code here"""
+        return input_values[0] ** node.exponent
 
     def gradient(self, node: Node, output_grad: Node) -> List[Node]:
-        """TODO: your code here"""
+        exponent = node.exponent
+        return [output_grad * exponent * power(node.inputs[0], exponent - 1)]
 
 class MeanOp(Op):
     """Op to compute mean along specified dimensions.
@@ -655,10 +689,11 @@ class MeanOp(Op):
 
     def compute(self, node: Node, input_values: List[torch.Tensor]) -> torch.Tensor:
         assert len(input_values) == 1
-        """TODO: your code here"""
+        return input_values[0].mean(dim=node.dim, keepdim=node.keepdim)
 
     def gradient(self, node: Node, output_grad: Node) -> List[Node]:
-        """TODO: your code here"""
+        count = sum_op(ones_like(node.inputs[0]), dim=node.dim, keepdim=True)
+        return [(output_grad / count) * ones_like(node.inputs[0])]
 
 # Create global instances of ops.
 # Your implementation should just use these instances, rather than creating new instances.
@@ -700,7 +735,23 @@ def topological_sort(nodes):
     List[Node]
         Nodes in topological order
     """
-    """TODO: your code here"""
+    if isinstance(nodes, Node):
+        nodes = [nodes]
+
+    visited = set()
+    order = []
+
+    def dfs(node: Node) -> None:
+        if node in visited:
+            return
+        visited.add(node)
+        for input_node in node.inputs:
+            dfs(input_node)
+        order.append(node)
+
+    for node in nodes:
+        dfs(node)
+    return order
 
 class Evaluator:
     """The node evaluator that computes the values of nodes in a computational graph."""
@@ -734,7 +785,20 @@ class Evaluator:
         eval_values: List[torch.Tensor]
             The list of values for nodes in `eval_nodes` field.
         """
-        """TODO: your code here"""
+        node_values: Dict[Node, torch.Tensor] = {}
+        for node in topological_sort(self.eval_nodes):
+            if node in input_values:
+                node_values[node] = input_values[node]
+                continue
+
+            if node.op is placeholder:
+                raise ValueError(f"Missing input value for placeholder node {node.name}")
+
+            node_values[node] = node.op.compute(
+                node, [node_values[input_node] for input_node in node.inputs]
+            )
+
+        return [node_values[node] for node in self.eval_nodes]
 
 
 def gradients(output_node: Node, nodes: List[Node]) -> List[Node]:
@@ -755,4 +819,18 @@ def gradients(output_node: Node, nodes: List[Node]) -> List[Node]:
     grad_nodes: List[Node]
         A list of gradient nodes, one for each input nodes respectively.
     """
-    """TODO: your code here"""
+    topo_order = topological_sort(output_node)
+    node_to_grad: Dict[Node, Node] = {output_node: ones_like(output_node)}
+
+    for node in reversed(topo_order):
+        if node not in node_to_grad or node.op is placeholder:
+            continue
+
+        input_grads = node.op.gradient(node, node_to_grad[node])
+        for input_node, input_grad in zip(node.inputs, input_grads):
+            if input_node in node_to_grad:
+                node_to_grad[input_node] = node_to_grad[input_node] + input_grad
+            else:
+                node_to_grad[input_node] = input_grad
+
+    return [node_to_grad.get(node, zeros_like(node)) for node in nodes]
