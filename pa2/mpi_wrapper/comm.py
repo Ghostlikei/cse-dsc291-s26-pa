@@ -80,6 +80,63 @@ class Communicator(object):
           - For the root process: (n-1) receives and (n-1) sends.
         """
         #TODO: Your code here
+        nprocs = self.comm.Get_size()
+        rank = self.comm.Get_rank()
+        root = 0
+        count_bytes = src_array.itemsize * src_array.size
+
+        if nprocs == 1:
+            np.copyto(dest_array, src_array)
+            return
+
+        if op == MPI.SUM:
+            reduce_fn = np.add
+        elif op == MPI.MIN:
+            reduce_fn = np.minimum
+        elif op == MPI.MAX:
+            reduce_fn = np.maximum
+        else:
+            raise ValueError("Unsupported reduction operator")
+
+        if nprocs & (nprocs - 1) == 0:
+            reduced = np.array(src_array, copy=True)
+            tmp = np.empty_like(src_array)
+            step = 1
+            while step < nprocs:
+                peer = rank ^ step
+                self.comm.Sendrecv(
+                    sendbuf=reduced,
+                    dest=peer,
+                    sendtag=101 + step,
+                    recvbuf=tmp,
+                    source=peer,
+                    recvtag=101 + step,
+                )
+                reduce_fn(reduced, tmp, out=reduced)
+                step *= 2
+            np.copyto(dest_array, reduced)
+            self.total_bytes_transferred += count_bytes * 2 * (nprocs.bit_length() - 1)
+            return
+
+        if rank == root:
+            reduced = np.array(src_array, copy=True)
+            tmp = np.empty_like(src_array)
+            for src_rank in range(nprocs):
+                if src_rank == root:
+                    continue
+                self.comm.Recv(tmp, source=src_rank, tag=101)
+                reduce_fn(reduced, tmp, out=reduced)
+
+            np.copyto(dest_array, reduced)
+            for dest_rank in range(nprocs):
+                if dest_rank == root:
+                    continue
+                self.comm.Send(dest_array, dest=dest_rank, tag=102)
+            self.total_bytes_transferred += count_bytes * 2 * (nprocs - 1)
+        else:
+            self.comm.Send(src_array, dest=root, tag=101)
+            self.comm.Recv(dest_array, source=root, tag=102)
+            self.total_bytes_transferred += count_bytes * 2
 
     def myAlltoall(self, src_array, dest_array):
         """
@@ -100,3 +157,38 @@ class Communicator(object):
         The total data transferred is updated for each pairwise exchange.
         """
         #TODO: Your code here
+        nprocs = self.comm.Get_size()
+        rank = self.comm.Get_rank()
+        assert src_array.size % nprocs == 0
+        assert dest_array.size % nprocs == 0
+
+        send_count = src_array.size // nprocs
+        recv_count = dest_array.size // nprocs
+        assert send_count == recv_count
+
+        src_flat = src_array.reshape(-1)
+        dest_flat = dest_array.reshape(-1)
+
+        local_start = rank * send_count
+        local_end = local_start + send_count
+        dest_flat[local_start:local_end] = src_flat[local_start:local_end]
+
+        for step in range(1, nprocs):
+            dest_rank = (rank + step) % nprocs
+            src_rank = (rank - step) % nprocs
+            send_start = dest_rank * send_count
+            send_end = send_start + send_count
+            recv_start = src_rank * recv_count
+            recv_end = recv_start + recv_count
+
+            self.comm.Sendrecv(
+                sendbuf=src_flat[send_start:send_end],
+                dest=dest_rank,
+                sendtag=201,
+                recvbuf=dest_flat[recv_start:recv_end],
+                source=src_rank,
+                recvtag=201,
+            )
+
+        seg_bytes = src_array.itemsize * send_count
+        self.total_bytes_transferred += seg_bytes * 2 * (nprocs - 1)

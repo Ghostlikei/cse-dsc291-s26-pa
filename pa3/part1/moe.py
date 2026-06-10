@@ -120,14 +120,18 @@ class ShardedLinear:
 
     def __call__(self, x):
         if x.shape[0] == 0:
-            return np.zeros((0, self.out_features_global), dtype=np.float32)
-
-        result = np.zeros((x.shape[0], self.out_features_global), dtype=np.float32)
+            return np.zeros((0, self.out_features_global), dtype=x.dtype)
 
         # TODO (Part 1.1): compute this rank's partial output and use a
         # collective so every rank ends up with the full
         # (batch_size, out_features) result.
-        return result
+        local_output = np.ascontiguousarray(np.dot(x, self.weight) + self.bias)
+        gathered = np.empty(
+            (self.world_size, x.shape[0], self.local_out_features),
+            dtype=local_output.dtype,
+        )
+        mpi.Allgather(local_output, gathered)
+        return np.concatenate([gathered[r] for r in range(self.world_size)], axis=1)
 
 
 class ShardedExpert:
@@ -190,6 +194,12 @@ class MoE_TP:
         # 2. Run each routed token through its assigned expert and
         #    gate-combine the results into `outputs`.
         indices, gates = self.router(x, self.topk)
+        for k in range(self.topk):
+            for i in range(batch_size):
+                expert_idx = indices[i, k]
+                gate = gates[i, k]
+                expert_output = self.experts[expert_idx](x[i : i + 1])
+                outputs[i] += gate * expert_output[0]
 
         return outputs
 
@@ -250,6 +260,25 @@ class MoE_EP:
         # 3. Run this rank's local expert on the tokens it received.
         # 4. Send the results back and gate-combine into `outputs`.
         indices, gates = self.router(x, self.topk)
+        send_buckets = [[] for _ in range(self.world_size)]
+        for k in range(self.topk):
+            for i in range(batch_size):
+                expert_rank = int(indices[i, k])
+                send_buckets[expert_rank].append(
+                    (i, float(gates[i, k]), np.ascontiguousarray(x[i]))
+                )
+
+        recv_buckets = mpi.alltoall(send_buckets)
+        response_buckets = [[] for _ in range(self.world_size)]
+        for source_rank, requests in enumerate(recv_buckets):
+            for token_idx, gate, token in requests:
+                expert_output = self.expert(token.reshape(1, -1))[0]
+                response_buckets[source_rank].append((token_idx, gate * expert_output))
+
+        recv_responses = mpi.alltoall(response_buckets)
+        for responses in recv_responses:
+            for token_idx, contribution in responses:
+                outputs[token_idx] += contribution
 
         return outputs
 

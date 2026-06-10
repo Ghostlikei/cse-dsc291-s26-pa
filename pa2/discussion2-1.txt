@@ -1,1 +1,1 @@
-Put discussion here for 2.1
+The custom all-reduce and all-to-all implementations use point-to-point messages, so they usually run slower than MPI's built-in collectives because MPI can use optimized algorithms, topology-aware scheduling, and lower-overhead internal protocols. Recursive-doubling all-reduce and ring all-to-all reduce the naive bottlenecks, but they still do explicit Python-level pairwise exchanges instead of using MPI's tuned collective implementation.
